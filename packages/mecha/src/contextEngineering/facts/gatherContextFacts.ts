@@ -1,10 +1,13 @@
 import { extractTodosFromMessages, normalizeTodosState } from '@lobechat/agent-runtime';
+import { AgentAccountIdentifier } from '@lobechat/builtin-tool-agent-account';
 import { AgentBuilderIdentifier } from '@lobechat/builtin-tool-agent-builder';
+import { AgentDocumentsIdentifier } from '@lobechat/builtin-tool-agent-documents';
 import { AgentManagementIdentifier } from '@lobechat/builtin-tool-agent-management';
 import {
   CloudSandboxIdentifier,
   formatSandboxStoragePromptVariables,
   formatUploadedFilesPrompt,
+  isPersistentSandboxMode,
 } from '@lobechat/builtin-tool-cloud-sandbox';
 import {
   type ComposioServiceSummary,
@@ -22,12 +25,17 @@ import { COMPOSIO_APP_TYPES } from '@lobechat/const';
 import {
   type AgentBuilderContext,
   type AgentManagementContext,
+  collectDocumentReads,
+  type DocumentReferenceItem,
   type GroupAgentBuilderContext,
   type PlanTodoConfig,
+  resolveDocumentReferences,
   resolveTopicReferences,
+  type RevokedDocumentReads,
   type TopicReferenceItem,
   type WorkspaceContext,
 } from '@lobechat/context-engine';
+import { agentDisplayName } from '@lobechat/types';
 import debug from 'debug';
 import pMap from 'p-map';
 
@@ -115,6 +123,93 @@ const gatherTopicReferences = async (
         : undefined,
     ),
   );
+};
+
+/**
+ * Resolve `<refer_document>` tags against the executing agent's documents. A
+ * share visitor never reads the creator's documents through a typed tag.
+ */
+const gatherDocumentReferences = async (
+  request: ContextFactRequest,
+  providers: ContextFactProviders,
+): Promise<DocumentReferenceItem[] | undefined> => {
+  // Client-side preprocessing may already have injected the references.
+  if (contains(request.messages, ['document_reference_context'])) return undefined;
+  if (!contains(request.messages, ['refer_document', 'refer\\_document'])) return undefined;
+  const agentId = request.agentId;
+  const { findAgentDocument } = providers;
+  if (request.shareVisitor || !agentId || !findAgentDocument) return undefined;
+
+  return attempt('documentReferences', () =>
+    resolveDocumentReferences(
+      request.messages as Array<{ content: string | unknown; role?: string }>,
+      (documentId) => findAgentDocument(agentId, documentId),
+      // Without the documents tool the agent cannot read an earlier-turn
+      // reference on demand, so keep inlining those too.
+      { inlineEarlierTurns: !request.enabledToolIds.includes(AgentDocumentsIdentifier) },
+    ),
+  );
+};
+
+/**
+ * Documents that earlier turns read and that have since been deleted or
+ * disabled. Injection already follows the live bindings; this covers the
+ * read results persisted in the conversation. Checked against the agent whose
+ * documents the model reads (the edited agent in the agent builder), only when
+ * the history holds a document read, and never for a share visitor.
+ */
+const gatherRevokedDocumentReads = async (
+  request: ContextFactRequest,
+  providers: ContextFactProviders,
+  agentId: string | undefined,
+): Promise<RevokedDocumentReads[] | undefined> => {
+  const { findRevokedDocumentReads } = providers;
+  if (request.shareVisitor || !agentId || !findRevokedDocumentReads) return undefined;
+
+  // In a group topic, other members' reads are judged against their own
+  // bindings; everything else against the agent whose documents the model reads.
+  const idsByMember = new Map<string | undefined, Set<string>>();
+  for (const read of collectDocumentReads(request.messages)) {
+    const member =
+      read.agentId && read.agentId !== request.agentId && read.agentId !== agentId
+        ? read.agentId
+        : undefined;
+    const ids = idsByMember.get(member) ?? new Set<string>();
+    ids.add(read.documentId);
+    idsByMember.set(member, ids);
+  }
+  if (idsByMember.size === 0) return undefined;
+
+  const sets = await Promise.all(
+    [...idsByMember].map(async ([member, ids]): Promise<RevokedDocumentReads> => {
+      const sortedIds = [...ids].sort();
+      let found: Awaited<ReturnType<typeof findRevokedDocumentReads>>;
+      try {
+        found = await findRevokedDocumentReads(member ?? agentId, sortedIds);
+      } catch (error) {
+        log('revokedDocumentReads failed, withholding unverified reads: %O', error);
+      }
+      // Fail closed: without an answer, a deleted document's old body must not
+      // slip through, so every read is withheld until the model reads it again.
+      if (!found) {
+        return { ...(member && { agentId: member }), documentIds: [], unverifiedIds: sortedIds };
+      }
+      // Sorted so the filtered prefix stays stable whatever order the host returns.
+      return {
+        ...(member && { agentId: member }),
+        agentDocumentReadIds: [...(found.agentDocumentReadIds ?? [])].sort(),
+        documentIds: [...(found.documentIds ?? [])].sort(),
+      };
+    }),
+  );
+
+  const hasRevocations = sets.some(
+    (set) =>
+      set.documentIds.length > 0 ||
+      (set.agentDocumentReadIds?.length ?? 0) > 0 ||
+      (set.unverifiedIds?.length ?? 0) > 0,
+  );
+  return hasRevocations ? sets : undefined;
 };
 
 /**
@@ -395,10 +490,14 @@ const gatherAgentManagementContext = async (
     // Self-management (updateAgent / installPlugin on itself) stays available
     // inside a sub-agent, so its own id is kept; only the delegation list goes.
     const currentAgent = request.agentId
-      ? { id: request.agentId, title: request.agent.title ?? undefined }
+      ? {
+          id: request.agentId,
+          name: request.agent.name ?? undefined,
+          title: request.agent.title ?? undefined,
+        }
       : undefined;
 
-    if (canDelegate) {
+    if (canDelegate && request.includeRecentAgents !== false) {
       const { listRecentAgents } = providers;
       const recent =
         (await attempt('recentAgents', () => listRecentAgents(AVAILABLE_AGENTS_LIMIT + 2))) ?? [];
@@ -409,6 +508,7 @@ const gatherAgentManagementContext = async (
         availableAgents: others.slice(0, AVAILABLE_AGENTS_LIMIT).map((a) => ({
           description: a.description ?? undefined,
           id: a.id,
+          name: a.name ?? undefined,
           title: a.title ?? 'Untitled',
         })),
         availableAgentsHasMore: others.length > AVAILABLE_AGENTS_LIMIT,
@@ -463,13 +563,32 @@ export const gatherContextFacts = async (
       attempt('agentDocuments', () =>
         docsAgentId ? providers.listAgentDocuments?.(docsAgentId) : undefined,
       ),
+    () =>
+      attempt('agentDocumentChanges', () =>
+        docsAgentId ? providers.listAgentDocumentChanges?.(docsAgentId) : undefined,
+      ),
+    () =>
+      attempt('agentAccountContext', async () => {
+        const context = await providers.listAgentAccountContext?.(request.agentId);
+        // Whether this step can actually read or answer mail is decided by the
+        // final tool set (custom / goal / chat modes can exclude the account
+        // tool), so the identity block must not promise a tool that is absent.
+        return context
+          ? {
+              ...context,
+              toolAvailable: request.enabledToolIds.includes(AgentAccountIdentifier),
+            }
+          : context;
+      }),
     () => gatherAgentBuilderContext(request, providers),
     () => gatherAgentManagementContext(request, providers),
     () => gatherComposioServices(request, providers),
     () => gatherCredentials(request, providers),
+    () => gatherDocumentReferences(request, providers),
     () => gatherGroupAgentBuilderContext(request, providers),
     () => gatherOnboardingContext(request, providers),
     () => gatherPlanTodo(request, providers),
+    () => gatherRevokedDocumentReads(request, providers, docsAgentId),
     () =>
       attempt('sandboxFiles', () =>
         sandboxEnabled && request.topicId
@@ -491,13 +610,17 @@ export const gatherContextFacts = async (
 
   const [
     agentDocuments,
+    agentDocumentChanges,
+    agentAccountContext,
     agentBuilderContext,
     agentManagementContext,
     composioServicesList,
     credentials,
+    documentReferences,
     groupAgentBuilderContext,
     onboardingContext,
     planTodo,
+    revokedDocumentReads,
     sandboxFiles,
     sandboxPersistence,
     topic,
@@ -507,10 +630,14 @@ export const gatherContextFacts = async (
   ] = await tupleSettled(tasks);
 
   return {
+    agentDocumentChanges,
     agentDocuments: agentDocuments?.length ? agentDocuments : undefined,
+    revokedDocumentReads,
     step: {
+      agentAccountContext,
       agentBuilderContext,
       agentManagementContext,
+      documentReferences,
       groupAgentBuilderContext,
       onboardingContext,
       planTodo,
@@ -522,6 +649,7 @@ export const gatherContextFacts = async (
       CREDS_LIST: credentials ? generateCredsList(credentials) : '',
       agent_description: request.agent.description ?? '',
       agent_id: request.agentId ?? '',
+      agent_name: agentDisplayName(request.agent) ?? '',
       agent_title: request.agent.title ?? '',
       // A credential is reachable whenever the dedicated sandbox tool is
       // exposed for 'auto' (independent of device routing) or no device is
@@ -537,7 +665,7 @@ export const gatherContextFacts = async (
       // Left out entirely for an ephemeral run so the variable generators'
       // fallback renders the original wording; spelling it out here would mean
       // two copies of the same ephemeral text to keep in step.
-      ...(sandboxPersistence?.mode === 'persistent'
+      ...(isPersistentSandboxMode(sandboxPersistence?.mode)
         ? formatSandboxStoragePromptVariables(sandboxPersistence)
         : {}),
       topic_id: request.topicId ?? '',

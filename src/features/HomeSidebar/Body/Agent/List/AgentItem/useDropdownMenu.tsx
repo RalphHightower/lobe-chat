@@ -35,6 +35,7 @@ import { useOptionalAgentModal } from '@/features/HomeSidebar/Body/Agent/ModalPr
 import { useResourceAccess } from '@/features/ResourcePermission/useResourceAccess';
 import VisibilityConfirmContent from '@/features/VisibilityConfirmContent';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
+import { useCopyAgentIdMenuItem } from '@/hooks/useCopyAgentIdMenuItem';
 import { usePermission } from '@/hooks/usePermission';
 import { useResourceManageable } from '@/hooks/useResourceManageable';
 import { agentService } from '@/services/agent';
@@ -47,6 +48,7 @@ import { getDeleteErrorMessageKey } from '@/utils/forbiddenError';
 
 import { useRevealSidebarSection } from '../../../../hooks';
 import { useSidebarItemVisibility } from '../../useSidebarItemVisibility';
+import { useSidebarPinMenuItems } from '../../useSidebarPinMenuItems';
 import { getAgentPublishErrorKey } from './agentMenuVisibility';
 
 const BUILTIN_SLUGS = new Set<string>(Object.values(BUILTIN_AGENT_SLUGS));
@@ -141,6 +143,7 @@ export const useAgentDropdownMenu = ({
   const activeWorkspaceId = useActiveWorkspaceId();
   const currentUserId = useUserStore(userProfileSelectors.userId);
   const { isSidebarItemVisible, setSidebarItemVisible } = useSidebarItemVisibility();
+  const refreshWorkspaceUserPreference = useUserStore((s) => s.refreshWorkspaceUserPreference);
   const isShownInSidebar = isSidebarItemVisible({ id, slug, type: 'agent', userId });
   const isPrivate = visibility === 'private';
   const isBuiltin = !!slug && BUILTIN_SLUGS.has(slug);
@@ -188,6 +191,8 @@ export const useAgentDropdownMenu = ({
     { userId, visibility },
   );
 
+  const copyAgentIdItem = useCopyAgentIdMenuItem(id);
+
   const isDefault = group === SessionDefaultGroup.Default;
 
   // Visibility flips move the item across accordions. Reveal the destination
@@ -196,21 +201,34 @@ export const useAgentDropdownMenu = ({
   // vanish from the sidebar.
   const revealSidebarSection = useRevealSidebarSection();
 
+  // Workspace: a personal pin for every member plus an owner/admin-only team
+  // pin on public rows. Personal mode keeps the single column-backed pin.
+  const { isTeamPinned, menuItems: workspacePinItems } = useSidebarPinMenuItems({
+    id,
+    pinned,
+    type: 'agent',
+    visibility,
+  });
+
   return useMemo(
     () => () =>
       [
-        ...(canEdit
-          ? [
-              {
-                icon: <Icon icon={pinned ? PinOff : Pin} />,
-                key: 'pin',
-                label: t(pinned ? 'pinOff' : 'pin'),
-                onClick: () => pinAgent(id, !pinned),
-                sfSymbol: pinned ? 'pin.slash' : 'pin',
-              },
-            ]
-          : []),
-        ...(isShownInSidebar
+        ...(activeWorkspaceId
+          ? workspacePinItems
+          : canEdit
+            ? [
+                {
+                  icon: <Icon icon={pinned ? PinOff : Pin} />,
+                  key: 'pin',
+                  label: t(pinned ? 'pinOff' : 'pin'),
+                  onClick: () => pinAgent(id, !pinned),
+                  sfSymbol: pinned ? 'pin.slash' : 'pin',
+                },
+              ]
+            : []),
+        // Team-pinned rows are the fixed section every member sees; hiding
+        // them would do nothing there.
+        ...(isShownInSidebar && !isTeamPinned
           ? [
               {
                 icon: <Icon icon={EyeOffIcon} />,
@@ -239,6 +257,7 @@ export const useAgentDropdownMenu = ({
           },
           sfSymbol: 'macwindow.badge.plus',
         },
+        ...(copyAgentIdItem ? [copyAgentIdItem] : []),
         ...(canConfigure || canCreate || canEdit ? [{ type: 'divider' as const }] : []),
         ...(canConfigure
           ? [
@@ -489,7 +508,12 @@ export const useAgentDropdownMenu = ({
                           onOk: async () => {
                             try {
                               await agentService.publishAgentToWorkspace(id);
-                              await refreshAgentList();
+                              // Publishing moves a private pin into this
+                              // member's personal pin list server-side.
+                              await Promise.all([
+                                refreshAgentList(),
+                                refreshWorkspaceUserPreference(),
+                              ]);
                               revealSidebarSection('agent');
                               toast.success(
                                 t('agent.publishToWorkspaceSuccess', {
@@ -537,7 +561,7 @@ export const useAgentDropdownMenu = ({
                             try {
                               await agentService.setAgentVisibility(id, 'private');
                               await refreshAgentList();
-                              revealSidebarSection('private');
+                              revealSidebarSection('agent');
                               toast.success(t('makePrivate.success', { ns: 'common' }));
                             } catch (error) {
                               console.error('Failed to make agent private:', error);
@@ -586,6 +610,8 @@ export const useAgentDropdownMenu = ({
       ] as DropdownItem[],
     [
       activeWorkspaceId,
+      workspacePinItems,
+      isTeamPinned,
       canCreate,
       canConfigure,
       canEdit,
@@ -609,6 +635,7 @@ export const useAgentDropdownMenu = ({
       labelsEnabled,
       openCreateLabelModal,
       openAgentInNewWindow,
+      copyAgentIdItem,
       sessionCustomGroups,
       group,
       isDefault,
@@ -620,6 +647,7 @@ export const useAgentDropdownMenu = ({
       isShownInSidebar,
       setSidebarItemVisible,
       refreshAgentList,
+      refreshWorkspaceUserPreference,
       revealSidebarSection,
       t,
     ],

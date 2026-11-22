@@ -1,6 +1,6 @@
 'use client';
 
-import { agentDisplayName, type AgentItem } from '@lobechat/types';
+import { agentDisplayName } from '@lobechat/types';
 import {
   ActionIcon,
   createStaticStyles,
@@ -11,25 +11,30 @@ import {
   Text,
 } from '@lobehub/ui';
 import { SkillsIcon } from '@lobehub/ui/icons';
-import { BookOpen, FileText, Settings, SquareTerminal } from 'lucide-react';
+import { BookOpen, FileText, Settings, SquareTerminal, UserRound } from 'lucide-react';
 import { memo, type PropsWithChildren, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import useSWR from 'swr';
 
+import { useFetchWorkspaceMembers } from '@/business/client/hooks/useFetchWorkspaceMembers';
 import { ModelIcon } from '@/components/LobeIcons';
 import { ArticleSkeleton } from '@/components/Skeleton';
+import UserAvatar from '@/components/UserAvatar';
+import { stopCardClick } from '@/features/MemberProfileCard/stopCardClick';
+import { useWorkspaceMemberProfile } from '@/features/MemberProfileCard/useWorkspaceMemberProfile';
 import ModelSelect from '@/features/ModelSelect';
 import { useResourceAccess } from '@/features/ResourcePermission/useResourceAccess';
 import { useWorkspaceAwareNavigate } from '@/features/Workspace/useWorkspaceAwareNavigate';
 import { usePermission } from '@/hooks/usePermission';
-import { agentProfileKeys } from '@/libs/swr/keys';
-import { agentService } from '@/services/agent';
 import { useAgentGroupStore } from '@/store/agentGroup';
 import { useHomeStore } from '@/store/home';
 import { homeAgentListSelectors } from '@/store/home/selectors';
 
 import AgentProfileCard from '.';
 import { resolveAgentRuntimeLabel } from './runtime';
+import {
+  type AgentProfilePreview as AgentPreview,
+  useAgentProfileDetail,
+} from './useAgentProfileDetail';
 
 const styles = createStaticStyles(({ css, cssVar }) => ({
   footer: css`
@@ -59,30 +64,19 @@ const styles = createStaticStyles(({ css, cssVar }) => ({
   `,
 }));
 
-type AgentPreview = Pick<
-  AgentItem,
-  'avatar' | 'backgroundColor' | 'description' | 'model' | 'name' | 'provider' | 'title'
->;
-
-interface FetchedAgent extends Partial<AgentPreview> {
-  agencyConfig?: { heterogeneousProvider?: { type?: string | null } | null } | null;
-  files?: unknown[];
-  id?: string;
-  knowledgeBases?: unknown[];
-  plugins?: string[];
-}
-
 interface AgentProfilePopupProps extends PropsWithChildren {
   /** Prefilled data for instant render; fetched data overrides once loaded. */
   agent?: Partial<AgentPreview>;
   agentId: string;
   /** When set, enables group-specific actions (settings nav + model change). */
   groupId?: string;
+  /** Where the card opens; defaults to above a hover trigger and beside a click one. */
+  placement?: 'top' | 'right' | 'bottom' | 'left';
   trigger?: 'click' | 'hover';
 }
 
 const AgentProfilePopup = memo<AgentProfilePopupProps>(
-  ({ agent, agentId, groupId, children, trigger = 'click' }) => {
+  ({ agent, agentId, groupId, children, placement, trigger = 'click' }) => {
     const { t } = useTranslation('chat');
     const navigate = useWorkspaceAwareNavigate();
     const [open, setOpen] = useState(false);
@@ -100,12 +94,12 @@ const AgentProfilePopup = memo<AgentProfilePopupProps>(
 
     const updateMemberAgentConfig = useAgentGroupStore((s) => s.updateMemberAgentConfig);
     const listEntry = useHomeStore(homeAgentListSelectors.getAgentById(agentId));
+    // In a workspace, the member who created the Agent is the one to ask about it.
+    // Load the member directory only once the card opens, whatever page hosts it.
+    useFetchWorkspaceMembers({ enabled: open && !!listEntry?.userId });
+    const creator = useWorkspaceMemberProfile(listEntry?.userId);
 
-    const { data: fetched, isLoading } = useSWR(
-      open && canConfigure ? agentProfileKeys.detail(agentId) : null,
-      () => agentService.getAgentConfigById(agentId) as Promise<FetchedAgent | null>,
-      { revalidateOnFocus: false },
-    );
+    const { detail: fetched, isLoading } = useAgentProfileDetail(agentId, open && !!canConfigure);
 
     const runtimeLabel = resolveAgentRuntimeLabel({
       fetchedType: fetched?.agencyConfig?.heterogeneousProvider?.type,
@@ -224,12 +218,28 @@ const AgentProfilePopup = memo<AgentProfilePopupProps>(
         </Flexbox>
       ) : null;
 
+    const creatorSection = creator ? (
+      <Flexbox horizontal align={'center'} className={styles.footer} gap={8}>
+        <Icon className={styles.statItem} icon={UserRound} size={14} />
+        <Text fontSize={12} type={'secondary'}>
+          {t('agentProfile.creator')}
+        </Text>
+        <Flexbox horizontal align={'center'} gap={6} style={{ minWidth: 0 }}>
+          <UserAvatar avatar={creator.avatar} name={creator.name} shape={'circle'} size={18} />
+          <Text ellipsis fontSize={12}>
+            {creator.name}
+          </Text>
+        </Flexbox>
+      </Flexbox>
+    ) : null;
+
     const content = showSkeleton ? (
       <div style={{ padding: 16, width: 280 }}>
         <ArticleSkeleton avatar rows={2} />
       </div>
     ) : (
       <AgentProfileCard
+        agentId={agentId}
         avatar={merged.avatar}
         backgroundColor={merged.backgroundColor}
         description={merged.description}
@@ -249,6 +259,7 @@ const AgentProfilePopup = memo<AgentProfilePopupProps>(
         }
         onHeaderClick={canConfigure ? handleHeaderClick : undefined}
       >
+        {creatorSection}
         {modelSection}
       </AgentProfileCard>
     );
@@ -256,11 +267,15 @@ const AgentProfilePopup = memo<AgentProfilePopupProps>(
     return (
       <Popover
         classNames={trigger === 'click' ? { trigger: styles.trigger } : undefined}
-        content={content}
         nativeButton={false}
         open={open}
-        placement={trigger === 'hover' ? 'top' : 'right'}
+        placement={placement ?? (trigger === 'hover' ? 'top' : 'right')}
         trigger={trigger}
+        content={
+          <div role="presentation" onClick={stopCardClick}>
+            {content}
+          </div>
+        }
         styles={{
           content: { borderRadius: 12, overflow: 'hidden', padding: 0 },
         }}

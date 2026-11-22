@@ -12,25 +12,16 @@ import {
   Text,
 } from '@lobehub/ui';
 import { ContainerIcon, PlusIcon, RefreshCwIcon } from 'lucide-react';
-import { memo, type ReactNode, useEffect, useState } from 'react';
+import { memo, type ReactNode, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import AsyncBoundary from '@/components/AsyncBoundary';
-import ListSkeleton from '@/components/ListSkeleton';
 
 import { openCreateEnvironmentModal } from './CreateEnvironmentModal';
-import { openCreateInstanceModal } from './CreateInstanceModal';
-import { openCreatedEnvironment } from './environmentCreated';
 import EnvironmentDetailPanel from './EnvironmentDetailPanel';
 import EnvironmentItem from './EnvironmentItem';
-import {
-  type CreatedEnvironment,
-  useEnvironmentActions,
-  useEnvironments,
-  useInstances,
-  useWorkspaceUsage,
-} from './useEnvironmentData';
-import WorkspaceUsageMeter from './WorkspaceUsageMeter';
+import { EnvironmentListSkeleton } from './Skeleton';
+import { type CreatedEnvironment, useEnvironments } from './useEnvironmentData';
 
 const styles = createStaticStyles(({ css }) => ({
   detailCol: css`
@@ -70,11 +61,14 @@ const styles = createStaticStyles(({ css }) => ({
 const LIST_MIN_HEIGHT = 4 * 72;
 
 /**
- * Environments and the copies built from them.
+ * Code environments and the folders initialized from them.
  *
  * An environment is a SPECIFICATION — the sources to check out, what makes them
- * usable, what they run with. What a sandbox builds from it is a cache, which is
- * why a copy can be thrown away and made again rather than repaired by hand.
+ * usable, what they run with. Writing one down needs no drive, so this page is
+ * there for everyone; what a sandbox builds from it on the drive is a cache,
+ * which is why a folder can be thrown away and made again rather than repaired
+ * by hand. Folders are initialized from the directory picker's "new folder";
+ * this page lists them, rebuilds, stops and deletes them.
  *
  * List beside detail, the shape the device manager uses: the rows carry only
  * what tells one environment from another, and picking one opens everything
@@ -98,90 +92,52 @@ interface EnvironmentManagerProps {
 
 const EnvironmentManager = memo<EnvironmentManagerProps>(({ tabs, visibility }) => {
   const { t } = useTranslation('setting');
-  const { data, error, isValidating, mutate } = useEnvironments(visibility);
-  const { data: instanceData, mutate: refreshInstances } = useInstances();
-  const { refresh: refreshUsage } = useWorkspaceUsage();
-  const { buildInstance } = useEnvironmentActions();
+  // `settled`: a list to paint — the stored one on a reload, confirmed behind
+  // it, a tab switch included. A stored empty list waits for the server.
+  const { environments, error, revalidate, settled } = useEnvironments(visibility);
 
   const [selectedId, setSelectedId] = useState<string>();
   // Whether a refresh the user asked for is still running.
   const [refreshing, setRefreshing] = useState(false);
-  /**
-   * Whether the first fetch of THIS mount has come back.
-   *
-   * A pool visited earlier is still in SWR's cache, so switching back to it
-   * rendered last time's answer instantly and revalidated behind the scenes —
-   * no skeleton, no sign anything was happening, and a list that may already
-   * have been wrong. Switching tabs is the question being asked again, so it
-   * waits for the new answer. Only the first fetch after a mount gates; later
-   * background revalidations must not throw away a list the reader is using.
-   */
-  const [ready, setReady] = useState(false);
 
-  useEffect(() => {
-    if (!isValidating) setReady(true);
-  }, [isValidating]);
-
-  const environments = data?.environments ?? [];
-  const instances = instanceData?.instances ?? [];
+  const list = environments ?? [];
   const selected = selectedId
-    ? environments.find((environment) => environment.id === selectedId)
+    ? list.find((environment) => environment.id === selectedId)
     : undefined;
 
   const select = (id: string) => {
     setSelectedId((current) => (current === id ? undefined : id));
   };
 
-  // The row's "new copy" shortcut: open the environment so the copy is seen
-  // landing in its list, and ask for it in the same dialog the panel's own
-  // button opens.
-  const createInstance = (id: string) => {
-    setSelectedId(id);
-    openCreateInstanceModal({ environmentId: id });
-  };
-
-  // No instance dialog after creating one: see `openCreatedEnvironment`.
-  const onEnvironmentCreated = (created: CreatedEnvironment) =>
-    openCreatedEnvironment(created, { buildInstance, select: setSelectedId });
+  // Open what was just made. Nothing is built: an environment is applied to
+  // a working directory when a conversation picks it.
+  const onEnvironmentCreated = (created: CreatedEnvironment) => setSelectedId(created.id);
 
   /**
-   * Both lists, because the two halves of what this page shows are fetched
-   * separately and the slow one — instance state, which needs the execution
-   * plane — is the one worth a manual refresh.
-   *
-   * The spinner is driven by this call rather than by SWR's `isValidating`,
-   * which is true of every fetch the page makes. Read off that flag the button
-   * span on a tab switch and on any background revalidation, reporting work
-   * nobody asked it to do and, worse, implying the click had already happened.
+   * The spinner is driven by this call rather than by `isValidating`, which is
+   * true of every fetch the page makes — read off that flag the button would
+   * spin on a tab switch and on any background revalidation.
    */
   const refresh = async () => {
     setRefreshing(true);
     try {
-      // The storage figure rides along, because this is the one moment the
-      // user has asked for a fresh answer — and re-measuring also stamps the
-      // workspace as active, which no page load should do on its own.
-      await Promise.all([mutate(), refreshInstances(), refreshUsage()]);
+      await revalidate();
     } finally {
       setRefreshing(false);
     }
   };
 
   /**
-   * The storage meter, the way to add one, and the way to refetch. Shared by
-   * both layouts because they are the same things wherever they sit; only the
-   * frame around them differs.
-   *
-   * No count of environments: the list is right below it and short enough to
-   * take in at a glance, so the number restated what the reader could already
-   * see. The meter stays because it is the one number the page cannot show —
-   * and the one that stops it working when it runs out.
+   * The way to add one, and the way to refetch. Shared by both layouts because
+   * they are the same things wherever they sit; only the frame around them
+   * differs. How much of the drive is used is the plan's business, and is
+   * shown with the plan's other usage rather than here.
    */
   const actions = (
     // `flex: none`, because this shares a `space-between` row with whatever
     // names the list. Left shrinkable, the group gets compressed by a wide
     // neighbour.
     <Flexbox horizontal align={'center'} gap={8} style={{ flex: 'none' }}>
-      <WorkspaceUsageMeter />
       <Button
         icon={<Icon icon={RefreshCwIcon} />}
         loading={refreshing}
@@ -198,16 +154,16 @@ const EnvironmentManager = memo<EnvironmentManagerProps>(({ tabs, visibility }) 
     </Flexbox>
   );
 
-  const list = (
+  const content = (
     <AsyncBoundary
-      // Both gated on the same signal, because the boundary reads `data` as
-      // "has anything settled": handing it the cache while saying the fetch is
-      // still running would show that cache, which is the thing being avoided.
-      data={ready ? data : undefined}
+      // A failed background refresh keeps the list it has: the boundary shows
+      // the error only while nothing has settled.
+      data={settled ? environments : undefined}
       error={error}
       errorVariant={'block'}
-      isEmpty={environments.length === 0}
-      isLoading={!ready}
+      isEmpty={settled && list.length === 0}
+      isLoading={!settled && !error}
+      loading={<EnvironmentListSkeleton />}
       empty={
         // Inside the same frame the rows land in, sized to the skeleton's
         // rows: loading, empty and loaded are one surface whose contents
@@ -234,48 +190,25 @@ const EnvironmentManager = memo<EnvironmentManagerProps>(({ tabs, visibility }) 
           </Center>
         </Flexbox>
       }
-      loading={
-        <Flexbox className={styles.listCol}>
-          <Flexbox padding={4}>
-            <ListSkeleton />
-          </Flexbox>
-        </Flexbox>
-      }
       onRetry={refresh}
     >
-      <Flexbox horizontal align={'flex-start'} gap={16}>
-        <Flexbox className={styles.listCol} flex={1}>
+      <Flexbox horizontal align={'flex-start'} gap={16} wrap={'wrap'}>
+        <Flexbox className={styles.listCol} flex={'1 1 320px'}>
           <Flexbox className={styles.listScroll} gap={2} padding={4}>
-            {environments.map((environment) => (
+            {list.map((environment) => (
               <EnvironmentItem
                 environment={environment}
                 key={environment.id}
                 selected={environment.id === selectedId}
-                instanceCount={
-                  instances.filter((instance) => instance.environmentId === environment.id).length
-                }
-                // What the environment's instances keep, summed. A brand-new
-                // instance has no snapshot and counts as nothing; when the
-                // snapshot store could not be reached the sizes are unknown,
-                // not zero, so the row says nothing rather than "0 B".
-                storageBytes={
-                  instanceData?.snapshotsUnavailable
-                    ? null
-                    : instances
-                        .filter((instance) => instance.environmentId === environment.id)
-                        .reduce((sum, instance) => sum + (instance.snapshot?.bytes ?? 0), 0)
-                }
-                onCreateInstance={() => createInstance(environment.id)}
                 onSelect={() => select(environment.id)}
               />
             ))}
           </Flexbox>
         </Flexbox>
-        {/* Twice the list's share. A row carries a name and two facts; the panel
-            carries a form, so an even split starved the half doing the work and
-            left the other half mostly empty. */}
+        {/* Keep enough space to identify environments and read their details.
+            When both columns no longer fit, wrap the detail below the list. */}
         {selected && (
-          <Flexbox className={styles.detailCol} flex={2}>
+          <Flexbox className={styles.detailCol} flex={'2 1 480px'}>
             {/* Keyed on the environment so the form's draft state resets when
                   the selection changes — a description typed for one
                   environment must not survive into another. */}
@@ -297,7 +230,7 @@ const EnvironmentManager = memo<EnvironmentManagerProps>(({ tabs, visibility }) 
    */
   return (
     <Flexbox gap={16}>
-      <Flexbox horizontal align={'center'} gap={16} justify={'space-between'}>
+      <Flexbox horizontal align={'center'} gap={16} justify={'space-between'} wrap={'wrap'}>
         {tabs ?? (
           <Text fontSize={16} weight={600}>
             {t('environments.mine')}
@@ -305,7 +238,7 @@ const EnvironmentManager = memo<EnvironmentManagerProps>(({ tabs, visibility }) 
         )}
         {actions}
       </Flexbox>
-      {list}
+      {content}
     </Flexbox>
   );
 });

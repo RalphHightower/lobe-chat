@@ -1,5 +1,6 @@
 import { TRPCError } from '@trpc/server';
 import { and, eq } from 'drizzle-orm';
+import pMap from 'p-map';
 import { z } from 'zod';
 
 import { withScopedPermission } from '@/business/server/trpc-middlewares/rbacPermission';
@@ -18,12 +19,14 @@ import {
   resolvePrecreatedTopicSnapshot,
 } from '@/server/services/aiAgent/pipeline/precreatedTopic';
 import { deviceGateway } from '@/server/services/deviceGateway';
+import { resolveProjectTopicSandbox } from '@/server/services/sandbox/projectPlacement';
 
 import {
   assertCanUseConversationTargets,
   assertCanUseTopicTargets,
   assertCanViewTopicTargets,
 } from './_helpers/conversationResourceGuard';
+import { getResourceConfigAccess } from './_helpers/resourceConfigGuard';
 import { assertCreatorTopicTargets } from './_helpers/shareVisitorTargetGuard';
 
 const procedure = wsCompatProcedure.use(serverDatabase).use(async (opts) => {
@@ -51,6 +54,54 @@ const procedure = wsCompatProcedure.use(serverDatabase).use(async (opts) => {
   });
 });
 const write = procedure.use(withScopedPermission('agent:update'));
+
+/** Per-agent permission lookups each hit the database; a large project must not fan out unbounded. */
+const CONFIG_ACCESS_LOOKUP_CONCURRENCY = 5;
+
+/**
+ * An agent's bound device is edit-level config (see `redactAgentConfig`): a
+ * reader without full config access keeps the pin's policy but not its device,
+ * so the sidebar offers that agent no device starts instead of leaking the id.
+ */
+const redactAgentDevicePins = async <
+  T extends { agentBoundDeviceId: string | null; agentId: string | null },
+>(
+  ctx: {
+    serverDB: Parameters<typeof getResourceConfigAccess>[0]['db'];
+    userId: string;
+    workspaceId?: string | null;
+    workspacePermissionCodes?: string[];
+  },
+  rows: T[],
+): Promise<T[]> => {
+  if (!ctx.workspaceId) return rows;
+  const pinnedAgentIds = [
+    ...new Set(rows.flatMap((row) => (row.agentId && row.agentBoundDeviceId ? [row.agentId] : []))),
+  ];
+  const fullAccess = new Set<string>();
+  await pMap(
+    pinnedAgentIds,
+    async (agentId) => {
+      const access = await getResourceConfigAccess(
+        {
+          db: ctx.serverDB,
+          grantedPermissions: ctx.workspacePermissionCodes,
+          userId: ctx.userId,
+          workspaceId: ctx.workspaceId,
+        },
+        'agent',
+        agentId,
+      );
+      if (access === 'full') fullAccess.add(agentId);
+    },
+    { concurrency: CONFIG_ACCESS_LOOKUP_CONCURRENCY },
+  );
+  return rows.map((row) =>
+    row.agentBoundDeviceId && !(row.agentId && fullAccess.has(row.agentId))
+      ? { ...row, agentBoundDeviceId: null }
+      : row,
+  );
+};
 const idInput = z.object({ id: z.string().uuid() });
 
 export const projectWorkingDirectoryRouter = router({
@@ -63,10 +114,11 @@ export const projectWorkingDirectoryRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      await assertCanUseTopicTargets(
-        { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId },
-        [input.topicId],
-      );
+      const guardCtx = { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId };
+      await assertCanUseTopicTargets(guardCtx, [input.topicId]);
+      // Same visitor guard as `moveTopic`: a share-visitor topic is not the
+      // member's conversation to file into a project.
+      await assertCreatorTopicTargets(guardCtx, [input.topicId]);
       return {
         data: await ctx.directoryRepo.associateTopic(
           input.projectId,
@@ -82,6 +134,8 @@ export const projectWorkingDirectoryRouter = router({
       z.object({
         projectId: z.string(),
         agentId: z.string(),
+        /** The project repository the conversation works in; the first one when left out. */
+        environmentId: z.string().optional(),
         title: z.string().trim().min(1).max(255),
       }),
     )
@@ -90,16 +144,28 @@ export const projectWorkingDirectoryRouter = router({
         { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId },
         [{ agentId: input.agentId }],
       );
-      if (!(await ctx.projectModel.findManageableById(input.projectId)))
+      // Everyone who can read a project collaborates in it, so starting a
+      // project conversation needs read access, not ownership.
+      if (!(await ctx.projectModel.findById(input.projectId)))
         throw new Error('Project not found or access denied');
-      const { snapshot } = await resolvePrecreatedTopicSnapshot(
-        ctx.precreatedTopicDeps,
-        input.agentId,
-      );
+      const [{ snapshot }, sandbox] = await Promise.all([
+        resolvePrecreatedTopicSnapshot(ctx.precreatedTopicDeps, input.agentId),
+        // A project with a repository works in it from the first message: the
+        // topic is written before any run, so no later pick would reach it.
+        resolveProjectTopicSandbox({
+          agentId: input.agentId,
+          db: ctx.serverDB,
+          environmentId: input.environmentId,
+          projectId: input.projectId,
+          userId: ctx.userId,
+          workspaceId: ctx.workspaceId ?? undefined,
+        }),
+      ]);
       return {
         data: await ctx.topicModel.create({
           ...snapshot,
           agentId: input.agentId,
+          metadata: { ...snapshot.metadata, ...sandbox },
           projectId: input.projectId,
           title: input.title,
         }),
@@ -114,7 +180,7 @@ export const projectWorkingDirectoryRouter = router({
         { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId },
         data.map((topic) => topic.id),
       );
-      return { data, success: true };
+      return { data: await redactAgentDevicePins(ctx, data), success: true };
     }),
   attachEnvironment: write
     .input(z.object({ projectId: z.string(), environmentId: z.string().uuid() }))
@@ -122,6 +188,44 @@ export const projectWorkingDirectoryRouter = router({
       data: await ctx.projectModel.attachEnvironment(input.projectId, input.environmentId),
       success: true,
     })),
+  /** Unlink an environment from the project; the environment itself is kept. */
+  detachEnvironment: write
+    .input(z.object({ projectId: z.string(), environmentId: z.string().uuid() }))
+    .mutation(async ({ ctx, input }) => ({
+      data: await ctx.projectModel.detachEnvironment(input.projectId, input.environmentId),
+      success: true,
+    })),
+  /**
+   * Link a GitHub repository to the project: the caller's environment for it,
+   * made when they have none, attached in the same request — the project
+   * composer's "add a repository" needs nothing else to start on the code.
+   */
+  attachRepository: write
+    .input(
+      z.object({
+        projectId: z.string(),
+        repository: z.object({
+          defaultBranch: z.string().max(255).optional(),
+          name: z.string().trim().min(1).max(255),
+          url: z.string().min(1).max(2048),
+        }),
+        /** `public` for a workspace-public agent, which applies published environments only. */
+        visibility: z.enum(['private', 'public']).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input: { projectId, repository, visibility } }) => {
+      // Checked before the environment is made, so a refusal leaves nothing behind.
+      if (!(await ctx.projectModel.findManageableById(projectId)))
+        throw new TRPCError({ code: 'NOT_FOUND', message: 'Project not found or access denied' });
+      const environment = await ctx.environmentModel.ensureForRepository({
+        defaultBranch: repository.defaultBranch,
+        name: repository.name,
+        repositoryUrl: repository.url,
+        visibility,
+      });
+      await ctx.projectModel.attachEnvironment(projectId, environment.id);
+      return { data: environment, success: true };
+    }),
   listEnvironments: procedure
     .input(z.object({ projectId: z.string().optional() }))
     .query(async ({ ctx, input }) => ({
@@ -161,6 +265,22 @@ export const projectWorkingDirectoryRouter = router({
           { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId },
           input.topicIds,
         );
+      // A binding pairs a device with a path on that device. Legacy topic
+      // metadata can pair one machine's device with another machine's path, and
+      // persisting that leaves every topic under it failing with
+      // `working_directory_not_found`. An unreachable device can't be verified
+      // and stays bindable; only a definite "not there" is rejected.
+      const stat = await deviceGateway.statPath({
+        deviceId: input.deviceId,
+        path: input.path,
+        userId: ctx.userId,
+        workspaceId: ctx.workspaceId ?? undefined,
+      });
+      if (stat && (!stat.exists || !stat.isDirectory))
+        throw new TRPCError({
+          code: 'PRECONDITION_FAILED',
+          message: 'Working directory does not exist on this device',
+        });
       return { data: await ctx.directoryRepo.bind(input), success: true };
     }),
   list: procedure
@@ -212,6 +332,48 @@ export const projectWorkingDirectoryRouter = router({
         success: true,
       };
     }),
+  /** Repoint a directory bound with the wrong device or path; its topics follow it. */
+  relocate: write
+    .input(
+      idInput.extend({
+        deviceId: z.string().min(1),
+        path: z.string().min(1),
+        projectId: z.string(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      // The same gate as `moveTopic`: the conversations move with the directory,
+      // so a destination the device cannot see must fail before anything moves.
+      const stat = await deviceGateway.statPath({
+        deviceId: input.deviceId,
+        path: input.path,
+        userId: ctx.userId,
+        workspaceId: ctx.workspaceId ?? undefined,
+      });
+      if (!stat?.exists || !stat.isDirectory)
+        throw new TRPCError({
+          code: 'PRECONDITION_FAILED',
+          message: 'Device is offline or working directory is unavailable',
+        });
+      // Relocating rewrites each topic's execution target and drops its CLI
+      // session, which is a write to every one of them: the caller needs `use`
+      // access to each, as `moveTopic` requires for one.
+      const topicIds = (await ctx.directoryModel.listTopics(input.id)).map((topic) => topic.id);
+      await assertCanUseTopicTargets(
+        { db: ctx.serverDB, userId: ctx.userId, workspaceId: ctx.workspaceId },
+        topicIds,
+      );
+      return {
+        data: await ctx.directoryRepo.relocate({ ...input, authorizedTopicIds: topicIds }),
+        success: true,
+      };
+    }),
+  remove: write
+    .input(idInput.extend({ projectId: z.string() }))
+    .mutation(async ({ ctx, input }) => ({
+      data: await ctx.directoryRepo.remove(input.projectId, input.id),
+      success: true,
+    })),
   resolve: procedure.input(idInput).query(async ({ ctx, input }) => ({
     data: await ctx.directoryModel.resolve(input.id),
     success: true,

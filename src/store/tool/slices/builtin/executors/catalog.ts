@@ -19,9 +19,11 @@ import { videoGenerationExecutor } from '@lobechat/builtin-tool-video-generation
 import type { IBuiltinToolExecutor } from '../types';
 import {
   ampExecutor,
+  antigravityExecutor,
   claudeCodeExecutor,
   codeBuddyExecutor,
   codexExecutor,
+  copilotExecutor,
   cursorExecutor,
   devinExecutor,
   droidExecutor,
@@ -35,23 +37,26 @@ import {
 import { activatorExecutor } from './lobe-activator';
 import { agentDocumentsExecutor } from './lobe-agent-documents';
 import { attachmentsExecutor } from './lobe-attachments';
+import { canvasExecutor } from './lobe-canvas';
 import { messageExecutor } from './lobe-message';
 import { notebookExecutor } from './lobe-notebook';
-import { pageAgentExecutor } from './lobe-page-agent';
 import { skillStoreExecutor } from './lobe-skill-store';
 import { skillsExecutor } from './lobe-skills';
 import { userInteractionExecutor } from './lobe-user-interaction';
 import { webBrowsing } from './lobe-web-browsing';
 import { webOnboardingExecutor } from './lobe-web-onboarding';
 import { localSystemExecutorWithGitEffects } from './localSystem';
+import { pageAgentHookExecutor, withPageEditHooks } from './pageEdits';
 
 export const builtinToolExecutors = [
   // Hook-only executors for heterogeneous CLI agents —
   // observe their shell tool results via `onAfterCall` (never invoked).
   ampExecutor,
+  antigravityExecutor,
   claudeCodeExecutor,
   codeBuddyExecutor,
   codexExecutor,
+  copilotExecutor,
   cursorExecutor,
   droidExecutor,
   devinExecutor,
@@ -67,7 +72,8 @@ export const builtinToolExecutors = [
   attachmentsExecutor,
   auvExecutor,
   calculatorExecutor,
-  cloudSandboxExecutor,
+  canvasExecutor,
+  withPageEditHooks(cloudSandboxExecutor),
   credsExecutor,
   groupAgentBuilderExecutor,
   groupManagementExecutor,
@@ -79,9 +85,9 @@ export const builtinToolExecutors = [
   memoryExecutor,
   messageExecutor,
   notebookExecutor,
-  pageAgentExecutor,
+  pageAgentHookExecutor,
   skillStoreExecutor,
-  skillsExecutor,
+  withPageEditHooks(skillsExecutor),
   taskExecutor,
   dashboardExecutor,
   videoGenerationExecutor,

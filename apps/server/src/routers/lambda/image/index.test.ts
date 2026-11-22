@@ -1,3 +1,4 @@
+import { TRPCClientError } from '@trpc/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AsyncTaskStatus, AsyncTaskType } from '@/types/asyncTask';
@@ -15,6 +16,8 @@ const {
   mockCreateAsyncCaller,
   mockGenerationTopicFindById,
   mockFindUserById,
+  mockGetAiProviderModelList,
+  mockGetAiProviderRuntimeState,
   mockInsertValues,
   mockIsLobeHubModelAvailable,
   mockResolveBusinessModelMapping,
@@ -30,6 +33,8 @@ const {
   mockCreateAsyncCaller: vi.fn(),
   mockGenerationTopicFindById: vi.fn(),
   mockFindUserById: vi.fn(),
+  mockGetAiProviderModelList: vi.fn(),
+  mockGetAiProviderRuntimeState: vi.fn(),
   mockInsertValues: [] as unknown[],
   mockIsLobeHubModelAvailable: vi.fn(),
   mockResolveBusinessModelMapping: vi.fn(),
@@ -76,6 +81,24 @@ vi.mock('@/database/models/user', () => ({
   UserModel: {
     findById: mockFindUserById,
   },
+}));
+
+vi.mock('@/database/repositories/aiInfra', () => ({
+  AiInfraRepos: vi.fn(function () {
+    return {
+      getAiProviderModelList: mockGetAiProviderModelList,
+      getAiProviderRuntimeState: mockGetAiProviderRuntimeState,
+    };
+  }),
+}));
+
+// User scoping (hidden builtin models) is covered by the service's own tests
+vi.mock('@/server/services/aiProviderAccess', () => ({
+  getUserScopedAiProviderRuntimeState: (_userId: string, load: () => Promise<unknown>) => load(),
+}));
+
+vi.mock('@/server/globalConfig', () => ({
+  getServerGlobalConfig: vi.fn(async () => ({ aiProvider: {} })),
 }));
 
 // Mock chargeBeforeGenerate
@@ -176,6 +199,7 @@ describe('imageRouter', () => {
     mockGetFullFileUrl.mockResolvedValue(null);
     mockFindUserById.mockResolvedValue({ email: 'user@example.com' });
     mockIsLobeHubModelAvailable.mockResolvedValue(true);
+    mockGetAiProviderModelList.mockResolvedValue([]);
     mockGenerationTopicFindById.mockResolvedValue({ id: 'topic-1' });
 
     // Setup default transaction mock
@@ -236,6 +260,68 @@ describe('imageRouter', () => {
   });
 
   describe('createImage', () => {
+    describe('default model selection', () => {
+      const imageModel = (providerId: string, id: string) => ({
+        abilities: {},
+        enabled: true,
+        id,
+        providerId,
+        type: 'image',
+      });
+
+      beforeEach(() => {
+        mockGetAiProviderRuntimeState.mockResolvedValue({
+          enabledAiModels: [
+            imageModel('openai', 'gpt-image-2'),
+            imageModel('lobehub', 'gpt-image-2'),
+            imageModel('lobehub', 'gemini-3.1-flash-image:image'),
+            { ...imageModel('lobehub', 'chat-model'), type: 'chat' },
+          ],
+          enabledImageAiProviders: [{ id: 'openai' }, { id: 'lobehub' }],
+        });
+      });
+
+      it('uses the image page default model when model and provider are omitted', async () => {
+        const caller = imageRouter.createCaller(createMockCtx());
+        await caller.createImage(createDefaultInput({ model: undefined, provider: undefined }));
+
+        expect(mockInsertValues[0]).toMatchObject({
+          model: 'gemini-3.1-flash-image:image',
+          provider: 'lobehub',
+        });
+        expect(mockChargeBeforeGenerate).toHaveBeenCalledWith(
+          expect.objectContaining({ model: 'gemini-3.1-flash-image:image', provider: 'lobehub' }),
+        );
+      });
+
+      it('uses the first enabled provider serving an explicit model', async () => {
+        const caller = imageRouter.createCaller(createMockCtx());
+        await caller.createImage(createDefaultInput({ model: 'gpt-image-2', provider: undefined }));
+
+        expect(mockInsertValues[0]).toMatchObject({ model: 'gpt-image-2', provider: 'openai' });
+      });
+
+      it('rejects before queueing when no enabled image model matches', async () => {
+        const caller = imageRouter.createCaller(createMockCtx());
+
+        await expect(
+          caller.createImage(createDefaultInput({ model: 'missing', provider: undefined })),
+        ).rejects.toThrow('No enabled image model matched missing.');
+        expect(mockServerDB.transaction).not.toHaveBeenCalled();
+      });
+
+      it('keeps an explicit model and provider without loading the runtime state', async () => {
+        const caller = imageRouter.createCaller(createMockCtx());
+        await caller.createImage(createDefaultInput());
+
+        expect(mockGetAiProviderRuntimeState).not.toHaveBeenCalled();
+        expect(mockInsertValues[0]).toMatchObject({
+          model: 'stable-diffusion',
+          provider: 'test-provider',
+        });
+      });
+    });
+
     it('should create image generation batch and generations successfully', async () => {
       const ctx = createMockCtx();
       const input = createDefaultInput();
@@ -310,6 +396,60 @@ describe('imageRouter', () => {
 
       expect(mockServerDB.transaction).not.toHaveBeenCalled();
       expect(mockCreateAsyncCaller).not.toHaveBeenCalled();
+    });
+
+    it('should reject params the model does not declare before charging or creating records', async () => {
+      mockGetAiProviderModelList.mockResolvedValue([
+        {
+          id: 'gpt-image-2.5',
+          parameters: { prompt: { default: '' }, size: { default: 'auto', enum: ['auto'] } },
+          type: 'image',
+        },
+      ]);
+
+      const caller = imageRouter.createCaller(createMockCtx());
+
+      await expect(
+        caller.createImage(createDefaultInput({ model: 'gpt-image-2.5', provider: 'lobehub' })),
+      ).rejects.toMatchObject({
+        code: 'BAD_REQUEST',
+        message: 'Unsupported parameters for gpt-image-2.5: height, width. Supported: prompt, size',
+      });
+
+      expect(mockGetAiProviderModelList).toHaveBeenCalledWith('lobehub', { type: 'image' });
+      expect(mockChargeBeforeGenerate).not.toHaveBeenCalled();
+      expect(mockServerDB.transaction).not.toHaveBeenCalled();
+    });
+
+    it('should accept params declared by the model', async () => {
+      mockGetAiProviderModelList.mockResolvedValue([
+        {
+          id: 'stable-diffusion',
+          parameters: {
+            height: { default: 512 },
+            prompt: { default: '' },
+            width: { default: 512 },
+          },
+          type: 'image',
+        },
+      ]);
+
+      const caller = imageRouter.createCaller(createMockCtx());
+
+      await expect(caller.createImage(createDefaultInput())).resolves.toMatchObject({
+        success: true,
+      });
+    });
+
+    it('should reject an empty prompt before charging or creating records', async () => {
+      const caller = imageRouter.createCaller(createMockCtx());
+
+      await expect(
+        caller.createImage(createDefaultInput({ params: { prompt: '  ' } })),
+      ).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+
+      expect(mockChargeBeforeGenerate).not.toHaveBeenCalled();
+      expect(mockServerDB.transaction).not.toHaveBeenCalled();
     });
 
     it('should convert imageUrls to S3 keys for database storage', async () => {
@@ -582,6 +722,48 @@ describe('imageRouter', () => {
         );
       } finally {
         process.off('unhandledRejection', unhandled);
+        consoleErrorSpy.mockRestore();
+      }
+    });
+
+    it('fails and refunds a task right away when the async router refuses the call', async () => {
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      // An internal JWT that expired before the async function verified it
+      const rejection = new TRPCClientError('Invalid JWT token', {
+        result: { error: { code: -32001, data: { code: 'UNAUTHORIZED' }, message: '' } },
+      } as any);
+      mockAsyncCallerCreateImage.mockResolvedValueOnce(undefined).mockRejectedValueOnce(rejection);
+      mockChargeBeforeGenerate.mockResolvedValue({
+        prechargeItems: [{ reservationKey: 'k-1' }, { reservationKey: 'k-2' }],
+      });
+
+      try {
+        const caller = imageRouter.createCaller(createMockCtx());
+        const result = await caller.createImage(createDefaultInput());
+        await vi.waitFor(() => expect(mockChargeAfterGenerate).toHaveBeenCalledTimes(1));
+
+        expect(result.success).toBe(true);
+        const rejectedTaskId = result.data.generations[1].asyncTaskId;
+        expect(mockAsyncTaskModelUpdate).toHaveBeenCalledTimes(1);
+        expect(mockAsyncTaskModelUpdate).toHaveBeenCalledWith(
+          rejectedTaskId,
+          expect.objectContaining({
+            error: expect.objectContaining({
+              body: expect.objectContaining({
+                detail: 'start async task error: Invalid JWT token',
+              }),
+            }),
+            status: AsyncTaskStatus.Error,
+          }),
+        );
+        expect(mockChargeAfterGenerate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            isError: true,
+            metadata: expect.objectContaining({ asyncTaskId: rejectedTaskId }),
+            prechargeResult: { reservationKey: 'k-2' },
+          }),
+        );
+      } finally {
         consoleErrorSpy.mockRestore();
       }
     });

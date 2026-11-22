@@ -1,26 +1,34 @@
 'use client';
 
-import { ActionIcon, createStaticStyles, Flexbox, Icon, Image, Tooltip } from '@lobehub/ui';
+import { ActionIcon, createStaticStyles, Flexbox, Icon, Image, toast, Tooltip } from '@lobehub/ui';
 import { ArrowUp, Info, ListEnd, Pencil, Trash2 } from 'lucide-react';
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import FileIcon from '@/components/FileIcon';
 import { useSingleton } from '@/hooks/useSingleton';
 import { useChatStore } from '@/store/chat';
 import { operationSelectors } from '@/store/chat/selectors';
+import { canSteerClientRun } from '@/store/chat/slices/agentRun/actions/transports/client/clientSteer';
 import {
+  isServerDeliveringQueuedMessage,
   type QueuedFile,
   type QueuedMessage,
   reconstructUploadFilesFromQueue,
-  SEND_NOW_CANCEL_REASON,
 } from '@/store/chat/slices/operation/types';
 import { messageMapKey } from '@/store/chat/utils/messageMapKey';
 import { useFileStore } from '@/store/file';
+import { useUserStore } from '@/store/user';
+import { userGeneralSettingsSelectors } from '@/store/user/selectors';
 
 import { useConversationResourceAccess } from '../hooks/useConversationResourceAccess';
 import { useConversationStore } from '../store';
-import { createQueueSendNowGate } from './utils';
+import {
+  createQueueSendNowGate,
+  getQueuedHintKey,
+  putQueuedMessageInEditor,
+  sendQueuedMessageNow,
+} from './utils';
 
 const PREVIEW_SIZE = 28;
 
@@ -202,7 +210,9 @@ const QueueTray = memo(() => {
   );
 
   const queuedMessages = useChatStore((s) => operationSelectors.getQueuedMessages(context)(s));
-  const removeQueuedMessage = useChatStore((s) => s.removeQueuedMessage);
+  const waitsForRunEnd = useChatStore(operationSelectors.isQueueDrainedAtRunEnd(context));
+  const followUpMode = useUserStore(userGeneralSettingsSelectors.followUpBehavior);
+  const withdrawQueuedMessage = useChatStore((s) => s.withdrawQueuedMessage);
   const dispatchChatUploadFileList = useFileStore((s) => s.dispatchChatUploadFileList);
   const editor = useConversationStore((s) => s.editor);
   const sendNowGate = useSingleton(createQueueSendNowGate);
@@ -211,17 +221,50 @@ const QueueTray = memo(() => {
   // input area, so the user can tweak the message and re-send. Without the
   // file restore, images attached to a queued message would silently disappear
   // when the user clicks the pencil.
+  // A follow-up queued on the server may already be on its way into the run;
+  // then it is neither edited nor sent again.
+  // Still in the tray: a run took it and the agent has not read it yet.
+  // Gone: it already landed in the conversation.
+  const toastAlreadyDelivered = useCallback(
+    (id: string) => {
+      const pending = useChatStore
+        .getState()
+        .queuedMessages[contextKey]?.find((queued) => queued.id === id);
+      toast.info(
+        t(
+          pending && isServerDeliveringQueuedMessage(pending)
+            ? 'inputQueue.alreadyDelivering'
+            : 'inputQueue.alreadyDelivered',
+        ),
+      );
+    },
+    [contextKey, t],
+  );
+
+  const withdraw = useCallback(
+    async (msg: QueuedMessage) => {
+      const withdrawn = await withdrawQueuedMessage(contextKey, msg.id).catch((error) => {
+        console.error('[QueueTray] withdrawing a queued message failed:', error);
+        toast.error(t('inputQueue.withdrawFailed'));
+        return undefined;
+      });
+      if (withdrawn === false) toastAlreadyDelivered(msg.id);
+      return !!withdrawn;
+    },
+    [contextKey, toastAlreadyDelivered, withdrawQueuedMessage],
+  );
+
   const handleEdit = useCallback(
-    (msg: QueuedMessage) => {
-      removeQueuedMessage(contextKey, msg.id);
-      editor?.setDocument('markdown', msg.content);
+    async (msg: QueuedMessage) => {
+      if (!(await withdraw(msg))) return;
+      if (editor) putQueuedMessageInEditor(editor, msg);
       editor?.focus();
       if (msg.filesPreview?.length) {
         const restored = reconstructUploadFilesFromQueue(msg.filesPreview);
-        dispatchChatUploadFileList({ files: restored, type: 'addFiles' });
+        dispatchChatUploadFileList(contextKey, { files: restored, type: 'addFiles' });
       }
     },
-    [contextKey, dispatchChatUploadFileList, editor, removeQueuedMessage],
+    [contextKey, dispatchChatUploadFileList, editor, withdraw],
   );
 
   // "Send now": cancel the currently running agent run for this context, then
@@ -229,46 +272,35 @@ const QueueTray = memo(() => {
   // remaining queue (if any) stays in place — the new turn's onComplete drain
   // will pick them up after it finishes. Reads chatStore inline so we don't
   // re-subscribe the whole tray to the operations map.
+  // The row shows it is on its way at once: stopping a CLI agent waits for the
+  // device to confirm, which can take seconds.
+  const [sendingId, setSendingId] = useState<string>();
   const handleSendNow = useCallback(
     async (msg: QueuedMessage) => {
       await sendNowGate
         .run(async () => {
-          const chat = useChatStore.getState();
-          // Cancel EVERY running blocker the item could be queued behind, not just the
-          // first: matching one op would miss an interim blocker or the second of the
-          // two concurrent `regenerate` ops a delAndRegenerate/delAndResendThread
-          // retry runs (outer wrapper + inner regenerateUserMessage). Leaving any
-          // blocker running would make the sendMessage below re-enqueue the item, so
-          // "Send now" becomes a no-op. The selector shares the queue-blocking
-          // predicate with the enqueue check.
-          const runningOpIds =
-            operationSelectors.getRunningQueueBlockingOperationIds(context)(chat);
-          const cancellationConfirmed = await Promise.all(
-            runningOpIds.map((id) => chat.cancelOperation(id, SEND_NOW_CANCEL_REASON)),
-          );
-          if (cancellationConfirmed.some((confirmed) => !confirmed)) {
-            throw new Error('Running agent cancellation was not confirmed');
+          setSendingId(msg.id);
+          try {
+            const outcome = await sendQueuedMessageNow({
+              chat: useChatStore.getState(),
+              context,
+              contextKey,
+              isQueued: (id) =>
+                !!useChatStore.getState().queuedMessages[contextKey]?.some((q) => q.id === id),
+              msg,
+              withdraw: (queued) => withdrawQueuedMessage(contextKey, queued.id),
+            });
+            if (outcome === 'delivered') toastAlreadyDelivered(msg.id);
+          } finally {
+            setSendingId(undefined);
           }
-          removeQueuedMessage(contextKey, msg.id);
-
-          // Reconstruct UploadFileItem-shaped objects so the optimistic temp message
-          // can rebuild imageList/videoList from the snapshotted preview metadata.
-          const filesArray = msg.filesPreview?.length
-            ? reconstructUploadFilesFromQueue(msg.filesPreview)
-            : msg.files?.length
-              ? (msg.files.map((id) => ({ id })) as any)
-              : undefined;
-          await chat.sendMessage({
-            context,
-            editorData: msg.editorData,
-            files: filesArray,
-            message: msg.content,
-            metadata: { ...msg.metadata, steer: true },
-          });
         })
-        .catch((error) => console.error('[QueueTray] sendNow failed:', error));
+        .catch((error) => {
+          console.error('[QueueTray] sendNow failed:', error);
+          toast.error(t('inputQueue.sendNowFailed'));
+        });
     },
-    [context, contextKey, removeQueuedMessage, sendNowGate],
+    [context, contextKey, sendNowGate, t, toastAlreadyDelivered, withdrawQueuedMessage],
   );
 
   if (queuedMessages.length === 0) return null;
@@ -278,15 +310,32 @@ const QueueTray = memo(() => {
   if (!canUseResource) return null;
 
   // The queue drains as one take-all and is merged into a single send, so a
-  // multi-item queue has to say "merges" instead of "sends".
-  const hintText = t(
-    queuedMessages.length > 1 ? 'inputQueue.queuedMergeHint' : 'inputQueue.queuedHint',
-  );
+  // multi-item queue has to say "merges" instead of "sends". A heterogeneous
+  // CLI run only drains once the whole run ends, not after the current step.
+  // One a run already took is no longer part of that merge: it says where it
+  // is instead and offers nothing to do with it.
+  const waitingCount = queuedMessages.filter(
+    (msg) => !isServerDeliveringQueuedMessage(msg) && !msg.localSteer,
+  ).length;
+  const hintText = t(getQueuedHintKey({ count: waitingCount, mode: followUpMode, waitsForRunEnd }));
 
   return (
     <Flexbox className={styles.container} gap={0}>
       {queuedMessages.map((msg, index) => {
         const previews = msg.filesPreview ?? [];
+        // A "send now" in progress keeps its row as is: it is interrupting the
+        // run to take this message back, and shows that with its spinner.
+        const delivering =
+          (isServerDeliveringQueuedMessage(msg) || msg.localSteer === 'delivering') &&
+          sendingId !== msg.id;
+        const rowHint = delivering
+          ? t('inputQueue.deliveringHint')
+          : msg.localSteer === 'unknown'
+            ? t('inputQueue.steerDeliveryUnknownHint')
+            : // An attachment or selection cannot join a running turn; it starts the next one.
+              followUpMode === 'steer' && !waitsForRunEnd && !canSteerClientRun(msg)
+              ? t('inputQueue.queuedHint')
+              : hintText;
         return (
           <Flexbox
             horizontal
@@ -324,35 +373,43 @@ const QueueTray = memo(() => {
               {/* Collapsed form. It is display:none while the sentence fits, so
                   it adds no tab stop there; when it shows it is a real
                   focusable control carrying the wording as its name. */}
-              <Tooltip title={hintText}>
-                <button aria-label={hintText} className={styles.hintGlyph} type={'button'}>
+              <Tooltip title={rowHint}>
+                <button aria-label={rowHint} className={styles.hintGlyph} type={'button'}>
                   <Icon icon={Info} size={13} />
                 </button>
               </Tooltip>
-              <span className={styles.hintText}>{hintText}</span>
+              <span className={styles.hintText}>{rowHint}</span>
             </span>
             <div style={{ flex: 1 }} />
-            <ActionIcon
-              aria-label={t('inputQueue.edit')}
-              icon={Pencil}
-              size="small"
-              title={t('inputQueue.edit')}
-              onClick={() => handleEdit(msg)}
-            />
-            <ActionIcon
-              aria-label={t('inputQueue.sendNow')}
-              icon={ArrowUp}
-              size="small"
-              title={t('inputQueue.sendNow')}
-              onClick={() => handleSendNow(msg)}
-            />
-            <ActionIcon
-              aria-label={t('inputQueue.delete')}
-              icon={Trash2}
-              size="small"
-              title={t('inputQueue.delete')}
-              onClick={() => removeQueuedMessage(contextKey, msg.id)}
-            />
+            {!delivering && (
+              <>
+                <ActionIcon
+                  aria-label={t('inputQueue.edit')}
+                  disabled={sendingId === msg.id}
+                  icon={Pencil}
+                  size="small"
+                  title={t('inputQueue.edit')}
+                  onClick={() => handleEdit(msg)}
+                />
+                <ActionIcon
+                  aria-label={t('inputQueue.sendNow')}
+                  disabled={!!sendingId}
+                  icon={ArrowUp}
+                  loading={sendingId === msg.id}
+                  size="small"
+                  title={t('inputQueue.sendNow')}
+                  onClick={() => handleSendNow(msg)}
+                />
+                <ActionIcon
+                  aria-label={t('inputQueue.delete')}
+                  disabled={sendingId === msg.id}
+                  icon={Trash2}
+                  size="small"
+                  title={t('inputQueue.delete')}
+                  onClick={() => withdraw(msg)}
+                />
+              </>
+            )}
           </Flexbox>
         );
       })}

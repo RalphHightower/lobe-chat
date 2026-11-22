@@ -1,3 +1,4 @@
+import { AgentAccountManifest } from '@lobechat/builtin-tool-agent-account';
 import { AttachmentsManifest } from '@lobechat/builtin-tool-attachments';
 import { AuvManifest } from '@lobechat/builtin-tool-auv';
 import { BrowserManifest } from '@lobechat/builtin-tool-browser';
@@ -5,6 +6,7 @@ import { CloudSandboxManifest } from '@lobechat/builtin-tool-cloud-sandbox';
 import { ImageGenerationManifest } from '@lobechat/builtin-tool-image-generation';
 import { KnowledgeBaseManifest } from '@lobechat/builtin-tool-knowledge-base';
 import { LocalSystemManifest } from '@lobechat/builtin-tool-local-system';
+import { McpEventsManifest } from '@lobechat/builtin-tool-mcp-events';
 import { MemoryManifest } from '@lobechat/builtin-tool-memory';
 import { MessageManifest } from '@lobechat/builtin-tool-message';
 import { RemoteDeviceManifest } from '@lobechat/builtin-tool-remote-device';
@@ -97,13 +99,19 @@ export const resolveToolRules = (request: ToolRuleRequest): ResolvedToolRules =>
     // Auto mode lets the model pick the sandbox or the routed device per
     // call, so the dedicated sandbox tool is offered there too.
     [AttachmentsManifest.identifier]: attachmentsEnabled,
-    [CloudSandboxManifest.identifier]: runtimeMode === 'cloud' || executionTarget === 'auto',
+    [CloudSandboxManifest.identifier]:
+      runtimeMode === 'cloud' || executionTarget === 'auto' || !!request.pageScope,
     [KnowledgeBaseManifest.identifier]: kbEnabled,
     [LocalSystemManifest.identifier]: localToolsEnabled,
     // The in-app browser drives the same machine as local-system.
     [BrowserManifest.identifier]: runtimeMode === 'local' && request.localExecutionReady,
     [MemoryManifest.identifier]: memoryEnabled,
     ...(request.isBotConversation && { [MessageManifest.identifier]: true }),
+    // The identity/inbox state is context, not a tool; this tool is the
+    // on-demand action half and only costs a schema when the agent owns an
+    // account. Replaces the always-on mailbox slot the channel design paid.
+    [AgentAccountManifest.identifier]: request.hasIdentityAccount ?? false,
+    [McpEventsManifest.identifier]: request.hasEventConnector ?? false,
     ...(request.isGroupSupervisor && enableAll(groupSupervisorToolIds)),
     // The device picker: only for device-capable targets behind a gateway,
     // and only while the run still has a device decision to make. The wall
@@ -115,6 +123,9 @@ export const resolveToolRules = (request: ToolRuleRequest): ResolvedToolRules =>
   // Walls follow the policy and the plan, with or without a gateway; the
   // Computer Use opt-in is a gateway device's own report.
   const excludedIdentifiers = new Set(request.disabledPluginIds ?? []);
+  // The flag and connector capability are authoritative, including explicit
+  // activation and custom-mode pinning. Browser runtimes omit this server fact.
+  if (!request.hasEventConnector) excludedIdentifiers.add(McpEventsManifest.identifier);
   if (device && !device.supportedTools?.includes(AuvManifest.identifier))
     excludedIdentifiers.add(AuvManifest.identifier);
   if (deviceAccess) {
@@ -132,7 +143,12 @@ export const resolveToolRules = (request: ToolRuleRequest): ResolvedToolRules =>
         ? [...pinnedPluginIds]
         : toolMode === 'chat'
           ? [...chatModeAllowedToolIds]
-          : [...defaultToolIds, ...(request.isGroupSupervisor ? groupSupervisorToolIds : [])],
+          : [
+              ...defaultToolIds,
+              ...(request.hasIdentityAccount ? [AgentAccountManifest.identifier] : []),
+              ...(request.hasEventConnector ? [McpEventsManifest.identifier] : []),
+              ...(request.isGroupSupervisor ? groupSupervisorToolIds : []),
+            ],
     deviceCapable,
     deviceLocked,
     excludedIdentifiers,

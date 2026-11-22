@@ -13,7 +13,7 @@ import {
   Tag,
   Text,
 } from '@lobehub/ui';
-import { FolderIcon, MoreHorizontal, Star } from 'lucide-react';
+import { FolderIcon, MoreHorizontal, Pin } from 'lucide-react';
 import { Fragment, memo, type MouseEvent, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -28,7 +28,7 @@ import { useTopicsViewStore } from './store';
 import type { GroupBy, TriggerFilter } from './types';
 import { getProjectGroupTitle, getProjectLabel, getTimeGroupTitle } from './utils';
 
-const KNOWN_TRIGGERS: readonly TriggerFilter[] = ['chat', 'api', 'task', 'eval'];
+const KNOWN_TRIGGERS: readonly TriggerFilter[] = ['chat', 'bot', 'webhook', 'api', 'task', 'eval'];
 
 const styles = createStaticStyles(({ css }) => ({
   cell: css`
@@ -207,7 +207,7 @@ const Row = memo<RowProps>(({ topic, agentId }) => {
       <div className={styles.cell}>
         <Flexbox horizontal align={'center'} gap={6}>
           {topic.favorite && (
-            <Icon icon={Star} size={12} style={{ color: cssVar.colorWarning, flexShrink: 0 }} />
+            <Icon icon={Pin} size={12} style={{ color: cssVar.colorTextTertiary, flexShrink: 0 }} />
           )}
           {BotPlatformIcon && (
             <BotPlatformIcon
